@@ -308,7 +308,7 @@
     // JSON API returns the entire conversation in one request — use it,
     // and keep the DOM sweep only as a fallback. Runs in the page context,
     // so the user's session cookies apply; nothing leaves claude.ai.
-    let claudeApiData = null;
+    let claudeApiData = null, claudeOrgId = null;
     if (isClaude) {
       try {
         updateProgress("Fetching conversation via claude.ai API (no scrolling needed)...");
@@ -329,7 +329,7 @@
             "?tree=True&rendering_mode=messages&render_all_tools=true",
             { credentials: "same-origin", signal: abortController.signal }
           );
-          if (res.ok) { claudeApiData = await res.json(); break; }
+          if (res.ok) { claudeApiData = await res.json(); claudeOrgId = org.uuid; break; }
         }
         if (!claudeApiData || !Array.isArray(claudeApiData.chat_messages) || !claudeApiData.chat_messages.length) {
           claudeApiData = null;
@@ -2159,18 +2159,34 @@
               : String(mimeType).startsWith('audio/')
                 ? "audio"
                 : "attachment";
-          const rawUrl = f.download_url || f.file_url || f.preview_url || f.thumbnail_url || f.url ||
+          const linkedUrl = f.download_url || f.file_url || f.preview_url || f.thumbnail_url || f.url ||
             (f.document_asset && (f.document_asset.download_url || f.document_asset.url)) ||
             (f.image_asset && (f.image_asset.download_url || f.image_asset.url)) || "";
+          // Claude's app downloads an upload's original bytes from
+          // /files/<uuid>/contents. Documents it marks "blob" (PDF, PowerPoint,
+          // code, Markdown) have no other link, and an image's other links
+          // are a smaller WebP preview, kept here as the fallback.
+          const fileUuid = f.file_uuid || (f.file_kind ? f.uuid : '') || '';
+          const originalUrl = fileUuid && claudeOrgId
+            ? "/api/organizations/" + claudeOrgId + "/files/" + encodeURIComponent(fileUuid) + "/contents"
+            : "";
+          // A pasted text or text file arrives as an attachment holding its
+          // full text, with no file behind it.
+          let textUrl = "";
+          if (!originalUrl && !linkedUrl && typeof f.extracted_content === "string" && f.extracted_content && options.includeMedia) {
+            textUrl = URL.createObjectURL(new Blob([f.extracted_content], { type: "text/plain;charset=utf-8" }));
+          }
+          const rawUrl = originalUrl || linkedUrl || textUrl;
           const identity = String(f.file_uuid || f.uuid || f.id || name || rawUrl);
           if (seenClaudeFiles.has(identity)) return;
           seenClaudeFiles.add(identity);
 
           if (rawUrl && options.includeMedia) {
             const fn = enqueueMedia(rawUrl, kind, name, {
-              preferredFilename: name,
-              mimeType,
+              preferredFilename: name || (textUrl ? "pasted-text.txt" : ""),
+              mimeType: textUrl ? "text/plain" : mimeType,
               logicalKey: 'claude-file:' + identity,
+              fallbackUrl: originalUrl && linkedUrl ? linkedUrl : "",
               // Claude's file endpoints require the page's authenticated
               // request context, so fetch them in this content script.
               forceLocal: true,
@@ -2482,12 +2498,25 @@
               blob = await res.blob();
             }
           } else {
-            const res = await fetch(item.url, {
-              credentials: 'include',
-              signal: abortController.signal,
-            });
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            blob = await res.blob();
+            // Try the original, then a fallback such as a preview copy.
+            let lastError = null;
+            for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))]) {
+              try {
+                const res = await fetch(url, {
+                  credentials: 'include',
+                  signal: abortController.signal,
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                blob = await res.blob();
+                if (!blob.size) throw new Error('Empty file');
+                break;
+              } catch (error) {
+                if (abortController.signal.aborted) throw error;
+                blob = null;
+                lastError = error;
+              }
+            }
+            if (!blob) throw lastError || new Error('No file URL');
           }
 
           const base64Data = await new Promise((resolve, reject) => {
