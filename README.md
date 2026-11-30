@@ -97,6 +97,10 @@ CI runs tests, lint, production build and downloadable packaging. Tests include 
 
 Please report issues with the exporter version, provider and redacted log. Do not publish conversation contents, session tokens or private attachment links.
 
+## 1.2.24
+
+Claude chats save your uploads again, as the original files. Claude keeps PDFs, PowerPoint files, code and Markdown uploads without any link in a chat's data, so they were only named in the export, and images were saved as Claude's smaller WebP previews. The exporter now downloads each upload from the address Claude's own app uses for the original file, falling back to the preview if that fails, and saves text you pasted or attached as a text file from the text Claude keeps. Checked by re-exporting three real AP Seminar chats from background tabs: 156, 28 and 12 uploads, against 111, 13 and 1 before, each opening as its real file type, such as an 18 MB PDF and a PowerPoint.
+
 ## 1.2.23
 
 Z.ai (GLM) chats now export. Open a chat at chat.z.ai in Chrome and pick its tab in the extension. The whole chat comes from Z.ai's chat API in one go, following the branch you are looking at, with GLM's reasoning, and tool calls and their results when those switches are on. Checked on a real 22 message agent chat in a background tab.

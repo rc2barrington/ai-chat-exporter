@@ -104,6 +104,16 @@ describe("extension media completeness", () => {
     expect(manifest.host_permissions).toContain("https://lh3.google.com/*");
   });
 
+  it("saves Claude uploads from their original bytes, and pasted text from its text", () => {
+    // PDF, PowerPoint and code uploads ("blob" files) have no link in the
+    // conversation data; images' links are WebP previews.
+    expect(contentScript).toContain('"/api/organizations/" + claudeOrgId + "/files/" + encodeURIComponent(fileUuid) + "/contents"');
+    expect(contentScript).toContain("claudeApiData = await res.json(); claudeOrgId = org.uuid;");
+    expect(contentScript).toContain('fallbackUrl: originalUrl && linkedUrl ? linkedUrl : ""');
+    expect(contentScript).toContain('new Blob([f.extracted_content], { type: "text/plain;charset=utf-8" })');
+    expect(contentScript).toContain("for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))])");
+  });
+
   it("lets tool results be left out on their own, and remembers every export setting", () => {
     const popup = readExtension("popup.html");
     const popupScript = readExtension("popup.js");
