@@ -97,6 +97,10 @@ CI runs tests, lint, production build and downloadable packaging. Tests include 
 
 Please report issues with the exporter version, provider and redacted log. Do not publish conversation contents, session tokens or private attachment links.
 
+## 1.2.25
+
+The Claude Code chat list opens in about two seconds instead of sitting on "Finding chats…" for over a minute. To name each chat the local app read every line of every saved session, about 1 GB on a long-used Mac, which took 81 seconds. It now searches the raw bytes for the title records and decodes only those lines, remembers the names of chats that have not changed, and reads them once in the background as soon as it starts, so the list is ready before the page asks. Checked on 81 real Claude Code chats: the same 81 titles as before, the first list 0.09 seconds after a restart.
+
 ## 1.2.24
 
 Claude chats save your uploads again, as the original files. Claude keeps PDFs, PowerPoint files, code and Markdown uploads without any link in a chat's data, so they were only named in the export, and images were saved as Claude's smaller WebP previews. The exporter now downloads each upload from the address Claude's own app uses for the original file, falling back to the preview if that fails, and saves text you pasted or attached as a text file from the text Claude keeps. Checked by re-exporting three real AP Seminar chats from background tabs: 156, 28 and 12 uploads, against 111, 13 and 1 before, each opening as its real file type, such as an 18 MB PDF and a PowerPoint.
