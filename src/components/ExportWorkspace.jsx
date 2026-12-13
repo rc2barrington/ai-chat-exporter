@@ -177,9 +177,10 @@ export function ExportWorkspace({ source }) {
     {!local && <section className="panel local-intro">
       <div className="section-icon">↙</div>
       <div><h2>Open your saved {name} chats</h2><p>No choosing folders or exporting from {name} first. The local app lists your conversations by name.</p>
-        <ol className="local-start-steps"><li><a href={`${import.meta.env.BASE_URL}downloads/ai-chat-exporter-local.zip`} download>Download the Mac app</a> and unzip it.</li><li>Double-click <strong>Open AI Chat Exporter.command</strong> in that folder.</li><li>Choose <strong>{name}</strong>, search for your chat, then export.</li></ol>
         <div className="actions"><a className="button" href={`http://127.0.0.1:${LOCAL_PORT}/ai-chat-exporter/?source=${source}`}>Open my {name} chats</a></div>
-        <p className="fine-print">Keep the launcher open while exporting. If the button cannot connect, open the launcher first. Requires <a href="https://nodejs.org/en/download">Node.js 22.13 or newer</a>.</p>
+        <p className="fine-print">Already running the exporter on this Mac? The button opens {name} directly. One local app handles Codex, Claude Code and OpenCode.</p>
+        <ol className="local-start-steps"><li>First time? <a href={`${import.meta.env.BASE_URL}downloads/ai-chat-exporter-local.zip`} download>Download the Mac app</a> and unzip it.</li><li>Double-click <strong>Open AI Chat Exporter.command</strong> in that folder.</li><li>Choose <strong>{name}</strong>, search for your chat, then export.</li></ol>
+        <p className="fine-print">If you started the launcher manually, keep it open while exporting. Requires <a href="https://nodejs.org/en/download">Node.js 22.15 or newer</a>.</p>
       </div>
     </section>}
     {(local || manualImport) && <><section className="panel">

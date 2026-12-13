@@ -6,6 +6,8 @@ Save browser conversations and local coding sessions as readable Markdown, with 
 
 Browser exports: ChatGPT, Claude.ai, Gemini, Grok, Google AI Overviews, Google AI Mode, Muse, Perplexity, Truthly and Z.ai (GLM). Local coding chats: Codex, Claude Code and OpenCode.
 
+There is one public edition. [PR #2](https://github.com/rc2barrington/ai-chat-exporter/pull/2) added OpenCode to the same local app as Codex and Claude Code. The website, extension and Mac download come from the same repository. The website links to the local app on port 4179 because only the local app reads saved sessions. If it already runs at login, use **Open my chats** without starting a second copy.
+
 ## Get started
 
 ### Browser chats
@@ -93,9 +95,17 @@ npm run local
 | `npm run build:standalone` | Single-file offline import UI in `dist-standalone/` |
 | `npm run deploy` | Build, package and publish GitHub Pages (checks the Git remote first) |
 
+Merging to `master` alone does not publish the site. Deploy the merged commit, then compare the live `build-info.json` and both downloads with the release. Chrome does not automatically update an unpacked extension: replace the files and reload it.
+
 CI runs tests, lint, production build and downloadable packaging. Tests include a payload larger than Chrome's 64 MiB message ceiling, byte-exact image deduplication, untruncated tool results, local file attachments, cancellation and ZIP directory timestamps. Browser-provider compatibility still requires live checks when those sites change.
 
 Please report issues with the exporter version, provider and redacted log. Do not publish conversation contents, session tokens or private attachment links.
+
+## 1.2.25
+
+The extension badge reads `1.2.25-media.1`. This build recognizes Claude's start marker, keeps the selected reply branch, recovers lazy Gemini images and retries previews, and reports missing files instead of treating a partial download as a complete export. It also checks for missing Z.ai replies and keeps longer ChatGPT answers when the page shows a shortened version. The Mac app includes the same extension and iPhone Shortcut as the website.
+
+The Claude Code chat list opens in about two seconds instead of sitting on "Finding chats…" for over a minute. To name each chat the local app read every line of every saved session, about 1 GB on a long-used Mac, which took 81 seconds. It now searches the raw bytes for the title records and decodes only those lines, remembers the names of chats that have not changed, and reads them once in the background as soon as it starts, so the list is ready before the page asks. Checked on 81 real Claude Code chats: the same 81 titles as before, the first list 0.09 seconds after a restart.
 
 ## 1.2.24
 

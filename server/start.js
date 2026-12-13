@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { localSessionsMiddleware, LOCAL_APP_VERSION } from "./localSessions.js";
+import { createLocalSessions, localSessionsMiddleware, LOCAL_APP_VERSION } from "./localSessions.js";
 import { LOCAL_PORT } from "../src/appConfig.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist");
@@ -12,12 +12,23 @@ if (built.version !== LOCAL_APP_VERSION) throw new Error("The built website does
 const port = Number(process.env.AI_EXPORTER_PORT || LOCAL_PORT);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("AI_EXPORTER_PORT must be an integer from 1024 through 65535.");
 const address = `http://127.0.0.1:${port}/ai-chat-exporter/?source=codex`;
-const api = localSessionsMiddleware();
-const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".zip": "application/zip", ".png": "image/png" };
+const store = createLocalSessions();
+const api = localSessionsMiddleware(store);
+const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".zip": "application/zip", ".png": "image/png", ".json": "application/json", ".shortcut": "application/octet-stream" };
 const server = http.createServer((req, res) => {
   api(req, res, async () => {
     try {
       const url = new URL(req.url, address);
+      // Local session access requires the numeric loopback origin.
+      const entry = url.pathname === "/" || url.pathname === "/ai-chat-exporter" ||
+        (url.pathname === "/ai-chat-exporter/" && req.headers.host === `localhost:${port}`);
+      if (entry && (req.method === "GET" || req.method === "HEAD")) {
+        const target = new URL(address);
+        if (url.search) target.search = url.search;
+        res.writeHead(302, { Location: target.href, "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
       const relative = decodeURIComponent(url.pathname).replace(/^\/ai-chat-exporter\/?/, "");
       const filename = path.resolve(root, relative || "index.html");
       if (filename !== root && !filename.startsWith(root + path.sep)) { res.writeHead(403); res.end(); return; }
@@ -39,4 +50,10 @@ server.on("error", async error => {
   console.error("An older exporter or another app is using this address. Close the previous exporter launcher window, then open this launcher again.");
   process.exitCode = 1;
 });
-server.listen(port, "127.0.0.1", () => { console.log(`AI Chat Exporter is ready: ${address}\nKeep this window open while exporting. Press Ctrl+C to stop.`); openBrowser(); });
+server.listen(port, "127.0.0.1", () => {
+  console.log(`AI Chat Exporter is ready: ${address}\nKeep this window open while exporting. Press Ctrl+C to stop.`);
+  openBrowser();
+  // Read Claude Code chat names now, so the first list is ready when the page
+  // asks. At login this runs in the background service with no page open.
+  store.list("claude-code").catch(() => { /* The page's own list reports any error. */ });
+});

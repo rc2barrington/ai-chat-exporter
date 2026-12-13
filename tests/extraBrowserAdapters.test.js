@@ -35,6 +35,17 @@ describe('Muse and Perplexity browser providers', () => {
     expect(data.messages[1].text).toContain('[Citation](<https://example.test/source>)');
     expect(JSON.stringify(data.messages)).not.toMatch(/Copy|Share/);
   });
+
+  it('prefers the real lazy picture in Muse and Perplexity photo tiles', () => {
+    const tile = '<button aria-label="photo.jpg"><img src="data:image/gif;base64,R0lGODlhAQABA" data-src="https://example.test/photo.jpg"></button>';
+    for (const result of [
+      adapter.extract(museDoc(message('1', 'user', tile) + message('2', 'assistant', 'Answer')), muse),
+      adapter.extract(doc(turn(tile, 'Answer')), perplexity),
+    ]) {
+      expect(result.remoteQueue.map(item => item.url)).toEqual(['https://example.test/photo.jpg']);
+      expect(result.messages[0].text).toContain('](media/');
+    }
+  });
   it('leaves Perplexity\'s hover toolbar, with the time asked, out of the question and title', () => {
     const toolbar = '<div class="opacity-0 group-hover/user-bubble:opacity-100"><span class="text-xs">12:07 AM</span><button aria-label="Copy"><svg></svg></button></div>';
     const result = adapter.extract(doc(turn(`${toolbar}<div data-message-bubble><p>Read both files</p></div>`, '<p>Done</p>')), perplexity);
@@ -646,6 +657,27 @@ describe('Z.ai', () => {
   it('recognises Z.ai chat pages only', () => {
     expect(adapter.siteName(chatUrl)).toBe('Z.ai');
     for (const url of ['https://chat.z.ai/', 'https://chat.z.ai.evil.test/c/x', 'http://chat.z.ai/c/x', 'https://z.ai/c/x']) expect(adapter.siteName(url)).toBe('');
+  });
+
+  it('does not claim Z.ai history is complete with a missing leaf or an empty reply', async () => {
+    for (const last of ['missing', 'a1old']) {
+      const { adapter: z, document } = zai({ last });
+      await expect(z.exportConversation(document, chatUrl)).rejects.toThrow('No partial export saved');
+    }
+  });
+
+  it('keeps directly linked Z.ai uploads on their own turn and respects the media setting', async () => {
+    const { adapter: z, document } = zai();
+    const original = tree.u2.files;
+    try {
+      tree.u2.files = [{ name: 'photo.png', url: '/uploads/photo.png' }];
+      const result = await z.exportConversation(document, chatUrl);
+      expect(result.remoteQueue).toEqual([{ url: 'https://chat.z.ai/uploads/photo.png', filename: 'zai-1-photo.png', kind: 'image' }]);
+      expect(result.messages[2].text).toContain('![photo.png](media/zai-1-photo.png)');
+      const disabled = await z.exportConversation(document, chatUrl, { includeMedia: false });
+      expect(disabled.remoteQueue).toEqual([]);
+      expect(disabled.messages[2].text).toContain('*File: photo.png*');
+    } finally { tree.u2.files = original; }
   });
 
   it('exports the shown branch with reasoning, tool calls and their results', async () => {

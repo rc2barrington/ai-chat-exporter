@@ -160,6 +160,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           downloadUrl: resData.downloadUrl,
           filename: resData.filename,
           folder: resData.folder,
+          missingMedia: resData.missingMedia,
           files: resData.files
         });
       })
@@ -233,15 +234,14 @@ async function processSessionDownload(data, options, signal) {
         let lastError;
         for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))]) {
           try {
-            // Gemini's upload links pass through lh3.google.com, which serves
-            // the picture only with the user's Google sign-in. Every other
-            // host gets no cookies.
-            const credentials = /^https:\/\/lh3\.googleusercontent\.com\/gg\//.test(url) ? 'include' : 'omit';
+            // Only Gemini's own Google image endpoints need a signed-in
+            // request. Never opt other providers or external links into it.
+            const googleImage = data.siteName === 'Gemini' && item.kind === 'image' &&
+              /^https:\/\/lh3\.(?:googleusercontent|google)\.com\/gg(?:-dl)?\//.test(url);
+            const credentials = googleImage ? 'include' : 'omit';
             const res = await fetch(url, { credentials, signal: controller.signal });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            blob = await res.blob();
-            if (!blob.size) throw new Error("Empty attachment response");
-            if (/^text\/html/i.test(blob.type) || (item.kind === "image" && /^text\//i.test(blob.type))) throw new Error("Attachment URL returned a web page instead of a file");
+            blob = globalThis.AIChatExporterCore.validateMedia(await res.blob(), item.kind);
             break;
           } catch (error) {
             blob = null;
@@ -297,6 +297,9 @@ async function processSessionDownload(data, options, signal) {
 
   if (options.includeMedia) {
     throwIfPackagingCancelled(signal);
+    for (const failure of data.failedFetches.slice(0, 10)) {
+      logProgress(`Missing ${failure.filename}: ${failure.error || failure.reason || "unavailable"}`, "error");
+    }
     logProgress(
       `Media result: ${data.savedMedia.length} saved, ${data.failedFetches.length} failed.`,
       data.failedFetches.length ? "error" : "info"
@@ -353,7 +356,7 @@ async function processSessionDownload(data, options, signal) {
       }
     }
     throwIfPackagingCancelled(signal);
-    return { folder: `${safeTitle}-${stamp}`, files };
+    return { folder: `${safeTitle}-${stamp}`, files, missingMedia: data.failedFetches.length };
 
   } else {
     // No media, save as pure Markdown through an object URL too. Keeping the
@@ -364,6 +367,6 @@ async function processSessionDownload(data, options, signal) {
     const downloadUrl = URL.createObjectURL(mdBlob);
     logProgress(`Generated markdown file.`, "info");
 
-    return { downloadUrl, filename: `${safeTitle}.md` };
+    return { downloadUrl, filename: `${safeTitle}.md`, missingMedia: data.failedFetches.length };
   }
 }

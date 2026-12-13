@@ -10,6 +10,8 @@ const readExtension = (name) => readFileSync(
 const background = readExtension("background.js");
 const contentScript = readExtension("contentScript.js");
 const offscreen = readExtension("offscreen.js");
+const extra = readExtension("extraBrowserAdapters.js");
+const core = readExtension("exportCore.js");
 const manifest = JSON.parse(readExtension("manifest.json"));
 
 describe("extension media completeness", () => {
@@ -80,8 +82,8 @@ describe("extension media completeness", () => {
   });
 
   it("captures lazy and CSS-backed images without excluding Gemini Drive media", () => {
-    expect(contentScript).toContain("data-srcset");
-    expect(contentScript).toContain("element.closest('picture')");
+    expect(extra).toContain("data-srcset");
+    expect(extra).toContain("element.closest('picture')");
     expect(contentScript).toContain("backgroundMediaUrl");
     expect(contentScript).toContain("child.toDataURL('image/png')");
     expect(contentScript).toContain("child.querySelector('img, picture, video, audio, canvas')");
@@ -97,9 +99,8 @@ describe("extension media completeness", () => {
     // action bar rule matched, so every picture in a chat was dropped.
     expect(contentScript).toContain("if (ancestor && !(message && ancestor.contains(message))) return true;");
     expect(contentScript).toContain("'sources-carousel-inline'");
-    expect(contentScript).toContain("url.pathname += '=s0';");
-    expect(contentScript).toContain("fallbackUrl: fullSize ? src : ''");
-    expect(offscreen).toContain("/^https:\\/\\/lh3\\.googleusercontent\\.com\\/gg\\//.test(url) ? 'include' : 'omit'");
+    expect(contentScript).toContain("imageSources(child, location.href, isGemini)");
+    expect(offscreen).toContain("googleImage ? 'include' : 'omit'");
     expect(offscreen).toContain("AIChatExporterCore.matchImageExtensions(data.savedMedia, references)");
     expect(manifest.host_permissions).toContain("https://lh3.google.com/*");
   });
@@ -111,7 +112,7 @@ describe("extension media completeness", () => {
     expect(contentScript).toContain("claudeApiData = await res.json(); claudeOrgId = org.uuid;");
     expect(contentScript).toContain('fallbackUrl: originalUrl && linkedUrl ? linkedUrl : ""');
     expect(contentScript).toContain('new Blob([f.extracted_content], { type: "text/plain;charset=utf-8" })');
-    expect(contentScript).toContain("for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))])");
+    expect(core).toContain("for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))])");
   });
 
   it("lets tool results be left out on their own, and remembers every export setting", () => {
@@ -127,7 +128,8 @@ describe("extension media completeness", () => {
 
   it("fetches authenticated same-origin attachments in the provider page", () => {
     expect(contentScript).toContain("new URL(absolute).origin === location.origin");
-    expect(contentScript).toContain("credentials: 'include'");
+    expect(contentScript).toContain("AIChatExporterCore.readPageMedia");
+    expect(core).toContain("credentials: 'include'");
   });
 
   it("keeps failure counts in Markdown without creating an error report file", () => {

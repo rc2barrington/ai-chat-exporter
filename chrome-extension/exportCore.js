@@ -1,4 +1,40 @@
 globalThis.AIChatExporterCore = (() => {
+  function validateMedia(blob, kind) {
+    if (!blob?.size) throw new Error("Empty attachment response");
+    const type = blob.type.split(";")[0].trim().toLowerCase();
+    if (type === "text/html" || type === "application/xhtml+xml" ||
+        (kind === "image" && type && !type.startsWith("image/") && type !== "application/octet-stream")) {
+      throw new Error("Attachment URL did not return the expected file type");
+    }
+    return blob;
+  }
+  // Fetch the original bytes first, even for blob URLs. Drawing a video to
+  // a canvas would silently turn it into one still frame.
+  async function readPageMedia(item, doc, signal) {
+    let lastError;
+    for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))]) {
+      try {
+        const response = await fetch(url, { credentials: 'include', signal });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return validateMedia(await response.blob(), item.kind);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        lastError = error;
+      }
+    }
+    if (item.kind === 'image') {
+      const img = Array.from(doc.querySelectorAll('img')).find(node =>
+        node.naturalWidth && [node.currentSrc, node.src].some(src => src && (src === item.url || src === item.fallbackUrl)));
+      if (img) {
+        const canvas = doc.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        return validateMedia(await new Promise(resolve => canvas.toBlob(resolve, 'image/png')), 'image');
+      }
+    }
+    throw lastError || new Error('No file URL');
+  }
   function zipLocalDate(date = new Date()) {
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000);
   }
@@ -69,5 +105,5 @@ globalThis.AIChatExporterCore = (() => {
     rewriteMedia(messages, aliases);
     return { savedMedia: unique, duplicates: aliases.size };
   }
-  return { zipLocalDate, stampZip, rewriteMedia, matchImageExtensions, deduplicateImages };
+  return { zipLocalDate, stampZip, rewriteMedia, matchImageExtensions, deduplicateImages, validateMedia, readPageMedia };
 })();

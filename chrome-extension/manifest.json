@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AI Chat Exporter",
-  "version": "1.2.24",
+  "version": "1.2.25",
+  "version_name": "1.2.25-media.1",
   "description": "Export ChatGPT, Claude, Gemini, Grok, Muse, Perplexity, Truthly, Z.ai and Google AI chats to Markdown, locally and privately.",
   "permissions": [
     "tabs",

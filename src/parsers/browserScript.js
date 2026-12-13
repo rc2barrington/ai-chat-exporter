@@ -74,7 +74,7 @@ export function buildConsoleCode(opts = {}) {
   var urlToFilename = new Map();
   var mediaCounter = 0;
 
-  function enqueueMedia(rawUrl, kind, alt) {
+  function enqueueMedia(rawUrl, kind, alt, fallbackUrl) {
     if (!rawUrl) return null;
     var absolute;
     try { absolute = new URL(rawUrl, location.href).href; } catch (e) { return null; }
@@ -82,7 +82,7 @@ export function buildConsoleCode(opts = {}) {
 
     var filename = generateMediaFilename(absolute, kind, mediaCounter++);
     urlToFilename.set(absolute, filename);
-    mediaQueue.push({ url: absolute, filename: filename, kind: kind, alt: alt || "" });
+    mediaQueue.push({ url: absolute, filename: filename, kind: kind, alt: alt || "", fallbackUrl: fallbackUrl || "" });
     return filename;
   }
 
@@ -134,9 +134,11 @@ export function buildConsoleCode(opts = {}) {
 
       // ----- Media -----
       if (tag === 'img') {
-        var src = child.currentSrc || child.src || child.getAttribute('src');
+        var sources = globalThis.AIChatExporterExtraAdapters.imageSources(child, location.href, isGemini);
+        var src = sources.url;
+        if (!src) return;
         var alt = adapters.imageLabel(child, isGemini);
-        var fname = enqueueMedia(src, 'image', alt);
+        var fname = enqueueMedia(src, 'image', alt, sources.fallbackUrl);
         var altText = alt ? ' - "' + alt + '"' : '';
         if (fname) {
           out += '\\n\\n![' + alt + '](media/' + fname + ')\\n*(Image: \`media/' + fname + '\`' + altText + ')*\\n\\n';
@@ -175,6 +177,10 @@ export function buildConsoleCode(opts = {}) {
       }
       // <a download> or known-file links (best-effort attachment capture)
       if (tag === 'a') {
+        if (child.querySelector('img, video, audio')) {
+          var nested = nodeToMarkdown(child);
+          if (nested.includes('media/')) { out += nested; return; }
+        }
         var href = child.getAttribute('href') || '';
         var downloadable = child.hasAttribute('download')
           || /\\.(pdf|csv|tsv|json|zip|txt|md|docx?|xlsx?|pptx?|py|js|ts|tsx|jsx|html|css|wav|mp3|mp4|mov|webm)(\\?.*)?$/i.test(href);
@@ -294,8 +300,8 @@ export function buildConsoleCode(opts = {}) {
       if (txt) ordered.push({ el: el, role: role, text: txt });
     });
   }
-  function captureGemini() {
-    document.querySelectorAll('user-query, model-response').forEach(function(el) {
+  function captureGemini(rows) {
+    rows.forEach(function(el) {
       if (seen.has(el)) return;
       seen.add(el);
       var role = el.tagName.toLowerCase() === 'user-query' ? '## You' : '## Gemini';
@@ -316,7 +322,6 @@ export function buildConsoleCode(opts = {}) {
     if (isGrok) captureGrok();
     else if (isClaude) captureClaude();
     else if (isChatGPT) captureChatGPT();
-    else captureGemini();
   }
 
   console.log('[Exporter] Scanning conversation...');
@@ -328,6 +333,13 @@ export function buildConsoleCode(opts = {}) {
       ordered = googleData.messages;
       mediaQueue = googleData.remoteQueue;
       siteName = googleData.siteName;
+    } catch (error) { banner.remove(); throw error; }
+  } else if (isGemini) {
+    try {
+      captureGemini(await globalThis.AIChatExporterExtraAdapters.geminiHistory(document, function(ms) {
+        return new Promise(function(resolve) { setTimeout(resolve, ms); });
+      }, function() {}, updateBanner, !REPLIES_ONLY_TXT));
+      if (!ordered.length) throw new Error("No Gemini messages found.");
     } catch (error) { banner.remove(); throw error; }
   } else {
   scrollTopTo(0);
@@ -378,60 +390,14 @@ export function buildConsoleCode(opts = {}) {
       var item = mediaQueue[i];
       updateBanner('Exporting: downloading media ' + (i + 1) + '/' + mediaQueue.length + '...');
       try {
-        var blob = null;
-
-        // blob: URLs (Gemini generated images, etc.) can't be fetched — capture via canvas.
-        if (item.url.startsWith('blob:')) {
-          if (item.kind === 'image') {
-            var imgEl = null;
-            var allImgs = document.querySelectorAll('img');
-            for (var j = 0; j < allImgs.length; j++) {
-              if (allImgs[j].src === item.url) { imgEl = allImgs[j]; break; }
-            }
-            if (imgEl && imgEl.naturalWidth) {
-              var cvs = document.createElement('canvas');
-              cvs.width = imgEl.naturalWidth;
-              cvs.height = imgEl.naturalHeight;
-              cvs.getContext('2d').drawImage(imgEl, 0, 0);
-              blob = await new Promise(function(resolve) { cvs.toBlob(resolve, 'image/png'); });
-            }
-          } else if (item.kind === 'video') {
-            var vidEl = null;
-            var allVids = document.querySelectorAll('video');
-            for (var j2 = 0; j2 < allVids.length; j2++) {
-              var v = allVids[j2];
-              var vSrc = v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
-              if (vSrc === item.url) { vidEl = v; break; }
-            }
-            if (vidEl && vidEl.videoWidth) {
-              var cvs2 = document.createElement('canvas');
-              cvs2.width = vidEl.videoWidth;
-              cvs2.height = vidEl.videoHeight;
-              cvs2.getContext('2d').drawImage(vidEl, 0, 0);
-              blob = await new Promise(function(resolve) { cvs2.toBlob(resolve, 'image/png'); });
-            }
-          }
-          if (!blob || !blob.size) throw new Error('blob URL canvas capture failed');
-        } else {
-          try {
-            var res = await fetch(item.url, { credentials: 'include', mode: 'cors' });
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            blob = await res.blob();
-            if (!blob.size || (item.kind === 'image' && /^text\\//i.test(blob.type))) throw new Error('Invalid media response');
-          } catch (fetchError) {
-            if (!item.fallbackUrl) throw fetchError;
-            var fallback = await fetch(item.fallbackUrl);
-            if (!fallback.ok) throw new Error('HTTP ' + fallback.status);
-            blob = await fallback.blob();
-          }
-        }
+        var blob = await globalThis.AIChatExporterCore.readPageMedia(item, document);
 
         var ext = extFromMime(blob.type);
         if (ext && !item.filename.toLowerCase().endsWith(ext)) {
           var oldFilename = item.filename;
           var stem = item.filename.replace(/\\.[a-z0-9]{1,5}$/i, '');
           item.filename = stem + ext;
-          referenceTargets.forEach(function(message) { message.text = message.text.split('media/' + oldFilename + ')').join('media/' + item.filename + ')'); });
+          globalThis.AIChatExporterCore.rewriteMedia(referenceTargets, new Map([[oldFilename, item.filename]]));
         }
         savedMedia.push({ filename: item.filename, blob: blob });
       } catch (err) {
@@ -529,8 +495,10 @@ export function buildConsoleCode(opts = {}) {
     setTimeout(function() { URL.revokeObjectURL(url); }, 2000);
   }
 
-  banner.textContent = 'Export complete! ' + ordered.length + ' messages saved.';
-  banner.style.background = '#065f46';
+  banner.textContent = failedFetches.length
+    ? 'Chat saved with ' + failedFetches.length + ' missing attachment(s).'
+    : 'Export complete! ' + ordered.length + ' messages saved.';
+  banner.style.background = failedFetches.length ? '#9a3412' : '#065f46';
   setTimeout(function() { banner.remove(); }, 4000);
 })();`;
 }

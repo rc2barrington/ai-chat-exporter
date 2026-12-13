@@ -122,7 +122,7 @@ globalThis.AIChatExporterExtraAdapters = (() => {
   // it as content_blocks from /messages/batch: "text", "reasoning", and
   // "tool_calls" (calls in content, what they returned in results). The
   // page's own sign-in token is in localStorage, as the app reads it.
-  async function exportZai(doc, href, { includeThinking = true, includeTools = true, includeToolResults, signal } = {}) {
+  async function exportZai(doc, href, { includeMedia = true, includeThinking = true, includeTools = true, includeToolResults, signal } = {}) {
     const results = includeToolResults ?? includeTools;
     const id = decodeURIComponent(new URL(href).pathname.split('/')[2] || '');
     let token = '';
@@ -139,7 +139,14 @@ globalThis.AIChatExporterExtraAdapters = (() => {
     const tree = chat?.chat?.history?.messages || {};
     const branch = [];
     const seen = new Set();
-    for (let node = tree[chat?.chat?.history?.currentId]; node && !seen.has(node.id); node = tree[node.parentId]) { seen.add(node.id); branch.unshift(node); }
+    for (let cursor = chat?.chat?.history?.currentId; cursor; cursor = tree[cursor].parentId) {
+      if (!Object.hasOwn(tree, cursor) || seen.has(cursor)) {
+        throw new Error('Z.ai returned a missing or repeated message in the selected branch. No partial export saved.');
+      }
+      seen.add(cursor);
+      branch.push(tree[cursor]);
+    }
+    branch.reverse();
     if (!branch.length) throw new Error('This Z.ai chat has no messages yet.');
     const stored = {};
     const missing = branch.filter(node => node.role === 'assistant' || typeof node.content !== 'string').map(node => node.id);
@@ -161,14 +168,28 @@ globalThis.AIChatExporterExtraAdapters = (() => {
       const thought = inner.replace(/<summary>[\s\S]*?<\/summary>/, '').replace(/^\s*>\s?/gm, '').trim();
       return includeThinking && thought ? quote(thought) + '\n\n' : '';
     });
-    const messages = [];
+    const messages = [], remoteQueue = [];
     let tools = 0;
     for (const node of branch) {
       const message = { ...node, ...(stored[node.id] || {}) };
       const parts = [];
       for (const file of Array.isArray(message.files) ? message.files : []) {
         const name = String(file?.name || file?.file?.filename || file?.filename || '').replace(/[[\]\r\n]/g, ' ').trim();
-        if (name) parts.push(`*File: ${name}*`);
+        const raw = file?.url || file?.file?.url;
+        let src;
+        if (includeMedia && typeof raw === 'string' && raw) {
+          try {
+            const target = new URL(raw, href);
+            if (['https:', 'blob:'].includes(target.protocol) || /^data:image\//i.test(raw)) src = target.href;
+          } catch { /* A file without a usable URL keeps its name. */ }
+        }
+        if (src) {
+          const image = file.type === 'image' || /^image\//.test(file.type) || /\.(png|jpe?g|gif|webp|avif)$/i.test(name);
+          const safe = name.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 120) || (image ? 'image.png' : 'file');
+          const filename = 'zai-' + (remoteQueue.length + 1) + '-' + safe;
+          remoteQueue.push({ url: src, filename, kind: image ? 'image' : 'attachment' });
+          parts.push((image ? '!' : '') + '[' + (name || safe) + '](media/' + filename + ')');
+        } else if (name) parts.push(`*File: ${name}*`);
       }
       if (message.role === 'user') {
         if (typeof message.content === 'string' && userText(message.content)) parts.push(userText(message.content));
@@ -201,6 +222,9 @@ globalThis.AIChatExporterExtraAdapters = (() => {
       }
       const text = parts.filter(Boolean).join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
       if (message.role === 'assistant' && message.done === false) throw new Error('Z.ai is still writing an answer. Export again when it finishes.');
+      if (message.role === 'assistant' && !text && !message.content_blocks?.length) {
+        throw new Error('Z.ai did not return a reply on the selected branch. No partial export saved.');
+      }
       if (text) messages.push({ role: message.role === 'user' ? '## You' : '## Z.ai', text });
     }
     if (!messages.length) throw new Error('This Z.ai chat has no messages yet.');
@@ -208,7 +232,7 @@ globalThis.AIChatExporterExtraAdapters = (() => {
     return {
       title: String(chat.title || '').replace(/[\r\n]/g, ' ').trim().slice(0, 140) || firstQuestion.slice(0, 140) || 'Z.ai chat',
       siteName: 'Z.ai', date: new Date().toISOString(), messages, messageCount: messages.length,
-      savedMedia: [], remoteQueue: [], failedFetches: [], appendix: '',
+      savedMedia: [], remoteQueue, failedFetches: [], appendix: '',
       history: { status: 'complete', basis: `Read all ${branch.length} messages of the chat's shown branch from Z.ai's chat API${tools ? `, which ran ${tools} tool call${tools === 1 ? '' : 's'}` : ''}.` },
     };
   }
@@ -339,6 +363,42 @@ globalThis.AIChatExporterExtraAdapters = (() => {
     if (provider === 'Perplexity') return perplexityEntries(doc, options);
     throw new Error('This provider is not supported.');
   }
+  // Pick a real source even when currentSrc is a spacer. Keep the displayed
+  // preview for a retry if the original or a larger rendition is unavailable.
+  function imageSources(element, href, gemini = false) {
+    const absolute = value => {
+      if (!value || value === '#' || /^data:image\/gif/i.test(value) && value.length < 160) return '';
+      try {
+        const url = new URL(value, href);
+        return /^(https?:|blob:|data:)$/.test(url.protocol) ? url.href : '';
+      } catch { return ''; }
+    };
+    const picture = element.closest('picture');
+    const candidates = [];
+    for (const source of [element, ...picture?.querySelectorAll('source') || []]) {
+      for (const key of ['data-srcset', 'srcset']) {
+        const set = source.getAttribute(key);
+        if (!set || set.startsWith('data:')) continue;
+        for (const entry of set.split(',')) {
+          const [raw, size = '1x'] = entry.trim().split(/\s+/);
+          const url = absolute(raw);
+          if (url) candidates.push({ url, score: (parseFloat(size) || 1) * (size.endsWith('x') ? 1000 : 1) });
+        }
+      }
+    }
+    const displayed = absolute(element.currentSrc) || absolute(element.getAttribute('src'));
+    const lazy = ['data-original', 'data-src', 'data-lazy-src', 'data-image-url', 'data-url']
+      .map(key => absolute(element.getAttribute(key))).find(Boolean);
+    const src = candidates.sort((a, b) => b.score - a.score)[0]?.url || lazy || displayed;
+    if (!src) return { url: '', fallbackUrl: '' };
+    const url = new URL(src);
+    if (gemini && url.hostname === 'lh3.googleusercontent.com' && /^\/gg(?:-dl)?\/[^/=]+(?:=[sw]\d+[-\w]*)?$/.test(url.pathname)) {
+      url.pathname = url.pathname.split('=')[0] + '=s0';
+    }
+    const fallbackUrl = [src, displayed, lazy].find(value => value && value !== url.href) || '';
+    return { url: url.href, fallbackUrl };
+  }
+
   function renderEntries(items, doc, href, { includeMedia = true, supplementalFiles = null } = {}) {
     const provider = siteName(href), remoteQueue = [], media = new Map(), failedFetches = [];
     const fileExtension = /\.(md|txt|pdf|docx?|xlsx?|pptx?|csv|json|zip|png|jpe?g|webp|gif|avif|heic|bmp|tiff?|svg|mp[34]|mov|webm|wav|m4a)(?:[?#]|$)/i;
@@ -346,11 +406,6 @@ globalThis.AIChatExporterExtraAdapters = (() => {
     const labelFilename = value => String(value || '').split(/\s+/).map(token => token.replace(/^[[(,:]+|[)\],;]+$/g, '')).find(token => fileExtension.test(token)) || '';
     const namedFile = value => !!labelFilename(value);
     const label = value => String(value || '').replace(/[[\]\r\n]/g, ' ').trim();
-    const srcsetUrl = value => {
-      const candidates = String(value || '');
-      if (candidates.startsWith('data:')) return candidates.split(/\s+/)[0];
-      return candidates.split(',').at(-1)?.trim().split(/\s+/)[0] || '';
-    };
     const url = value => {
       if (!value) return '';
       try {
@@ -389,7 +444,7 @@ globalThis.AIChatExporterExtraAdapters = (() => {
       const key = uploadKey(file.src);
       if (key && isImage(file.src)) uploads.set(key, file);
     }
-    function asset(src, name, kind) {
+    function asset(src, name, kind, fallbackUrl) {
       if (!includeMedia) return src;
       const key = provider === 'Perplexity' ? uploadKey(src) : '';
       const preferred = key && uploads.get(key);
@@ -398,7 +453,9 @@ globalThis.AIChatExporterExtraAdapters = (() => {
       if (!media.has(identity)) {
         const safe = label(name).replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^\.+/, '') || 'attachment';
         const filename = `${provider.toLowerCase()}-${media.size + 1}-${safe}`;
-        media.set(identity, filename); remoteQueue.push({ url: canonical, filename, kind });
+        media.set(identity, filename);
+        const fallback = canonical !== src ? src : fallbackUrl;
+        remoteQueue.push({ url: canonical, filename, kind, ...(fallback ? { fallbackUrl: fallback } : {}) });
       }
       return `media/${media.get(identity)}`;
     }
@@ -431,7 +488,8 @@ globalThis.AIChatExporterExtraAdapters = (() => {
           const target = asset(direct, name || new URL(direct).pathname.split('/').pop(), 'image');
           return `\n\n![${name || 'Image'}](${target.startsWith('media/') ? target : `<${target}>`})\n\n`;
         }
-        if ((tag === 'button' || node.getAttribute('role') === 'button') && namedFile(name) && !node.querySelector('a[href],img.outline-media-protection-border')) {
+        if (tag === 'button' && isImage(name) && node.querySelector('img')) return render(node.querySelector('img'));
+        if ((tag === 'button' || node.getAttribute('role') === 'button') && namedFile(name) && !node.querySelector('a[href],img')) {
           if (!isImage(name)) return name;
           if (includeMedia) failedFetches.push({ filename: name, url: href, reason: 'This image card has no direct image URL.' });
           return `\n\n[Image unavailable in export: ${name}]\n\n`;
@@ -449,17 +507,14 @@ globalThis.AIChatExporterExtraAdapters = (() => {
       if (node.matches('[data-copy-exclude],[data-message-accessibility-surrogate],[data-workflow-text-footer],[hidden],[aria-hidden="true"],.sr-only') || ['script','style','svg','button','input','textarea'].includes(tag)) return '';
       if (tag === 'img' || tag === 'video' || tag === 'audio') {
         if (tag !== 'img') return '';
-        const picture = node.parentElement?.tagName === 'PICTURE' ? node.parentElement.querySelector('source') : null;
-        const src = url(node.currentSrc || node.getAttribute('src') || node.getAttribute('data-src') ||
-          node.getAttribute('data-original') || srcsetUrl(node.getAttribute('srcset') || node.getAttribute('data-srcset') || picture?.getAttribute('srcset')) ||
-          node.querySelector('source')?.getAttribute('src'));
+        const { url: src, fallbackUrl } = imageSources(node, href);
         if (!src || node.closest('[aria-hidden="true"],.space-icon,[class*="avatar"],[class*="favicon"]')) return '';
         // Icons bundled with the Muse app, such as connector logos, are not
         // conversation images.
         if (provider === 'Muse' && /^\/_next\/static\//.test(new URL(src).pathname)) return '';
         const name = new URL(src).pathname.split('/').pop();
         const filename = /\.[a-z0-9]{2,5}$/i.test(name) ? name : `${tag}.${tag === 'img' ? 'png' : tag === 'video' ? 'mp4' : 'mp3'}`;
-        const target = asset(src, filename, tag === 'img' ? 'image' : tag);
+        const target = asset(src, filename, 'image', fallbackUrl);
         return `\n\n${tag === 'img' ? '!' : ''}[${label(node.getAttribute('alt')) || tag}](${target.startsWith('media/') ? target : `<${target}>`})\n\n`;
       }
       if (tag === 'pre') {
@@ -974,5 +1029,134 @@ globalThis.AIChatExporterExtraAdapters = (() => {
       scroll.scrollTop = provider === 'Perplexity' && originalAtBottom ? scroll.scrollHeight : original;
     }
   }
-  return { names: ['Muse', 'Perplexity', 'Truthly', 'Z.ai'], siteName, extract, exportConversation, serveTruthly };
+  function claudeChain(data) {
+    const rows = data.chat_messages;
+    if (!data.current_leaf_message_uuid || !rows.some(m => "parent_message_uuid" in m)) return rows;
+    const byId = new Map(rows.map(m => [m.uuid, m]));
+    const path = [], seen = new Set();
+    let id = data.current_leaf_message_uuid;
+    // Claude's first message points to a synthetic root, not another row.
+    const roots = new Set(["00000000-0000-4000-8000-000000000000", "00000000-0000-0000-0000-000000000000"]);
+    while (id && !roots.has(id)) {
+      if (seen.has(id) || !byId.has(id)) throw new Error("Claude returned a broken conversation chain. No partial export saved.");
+      seen.add(id);
+      const row = byId.get(id);
+      path.push(row);
+      id = row.parent_message_uuid;
+    }
+    return path.reverse();
+  }
+
+  async function geminiHistory(doc, wait, check, progress, includeMedia = true) {
+    const url = doc.URL;
+    const findScroller = () => doc.querySelector("infinite-scroller.chat-history");
+    let sc = findScroller();
+    for (let attempt = 0; !sc && attempt < 20; attempt++) {
+      await wait(250);
+      check();
+      if (doc.URL !== url) throw new Error("Gemini conversation changed during export.");
+      sc = findScroller();
+    }
+    if (!sc) throw new Error("Gemini chat history is not ready. Open the conversation and retry.");
+    const read = () => Array.from(sc.querySelectorAll("user-query, model-response"));
+    const loading = () => sc.matches('[aria-busy="true"]') ||
+      Array.from(sc.querySelectorAll('[aria-busy="true"], [role="progressbar"], mat-spinner')).some(el =>
+        !el.closest("[hidden]") && (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true, opacityProperty: true })));
+    // Angular can recreate the same rows while prepending history. Check
+    // replacements in position, never deduplicate turns by their text.
+    function sameTurn(before, after) {
+      if (before === after) return true;
+      if (before.tagName !== after.tagName) return false;
+      const text = before.textContent.trim();
+      return text ? text === after.textContent.trim() : before.isEqualNode(after);
+    }
+    let rows = read();
+    const start = Date.now();
+    let lastGrowth = start;
+    let quiet = 0;
+    let nextReport = start;
+    let unstable = 0;
+    const visited = new WeakSet();
+    // Only visit turns with an unresolved image. Most chats need no second
+    // scroll pass. Never click a card or move the browser window.
+    async function loadPictures() {
+      const unresolved = row => {
+        const missing = Array.from(row.querySelectorAll('img[loading="lazy"], generated-image img, user-uploaded-image img, .image-container img'))
+          .find(img => !imageSources(img, url, true).url);
+        return missing || Array.from(row.querySelectorAll('generated-image, user-uploaded-image'))
+          .find(tile => !tile.querySelector('img, canvas'));
+      };
+      const until = Date.now() + 20000;
+      for (const row of rows) {
+        if (visited.has(row) || Date.now() >= until) continue;
+        const tile = unresolved(row);
+        if (!tile) continue;
+        check();
+        visited.add(row);
+        progress("Loading a lazy Gemini image...");
+        sc.scrollTop += tile.getBoundingClientRect().top - sc.getBoundingClientRect().top - sc.clientHeight / 3;
+        for (let round = 0; round < 8 && unresolved(row); round++) {
+          await wait(200);
+          check();
+          if (doc.URL !== url || !doc.contains(sc)) throw new Error("Gemini conversation changed during export.");
+        }
+      }
+    }
+    while (Date.now() - lastGrowth < 90000) {
+      check();
+      if (sc.scrollTop <= 1) {
+        sc.scrollTop = Math.min(350, Math.ceil(sc.clientHeight / 2));
+        await wait(80);
+        check();
+      }
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new doc.defaultView.Event("scroll", { bubbles: true }));
+      const until = Date.now() + [2000, 4000, 7000, 12000][quiet];
+      let changed = false;
+      do {
+        await wait(300);
+        check();
+        if (doc.URL !== url || !doc.contains(sc)) throw new Error("Gemini conversation changed during export.");
+        const now = read();
+        if (Date.now() >= nextReport) {
+          progress("Checking Gemini history: " + now.length + " messages, " + Math.round((Date.now() - start)/1000) + "s");
+          nextReport = Date.now() + 2000;
+        }
+        // A prepend must preserve the previous chain, including repeated prompts.
+        if (now.length < rows.length || rows.some((row, i) => !sameTurn(row, now[now.length - rows.length + i]))) {
+          // A render may briefly detach rows. Never accept a persistent gap.
+          if (++unstable < 6) continue;
+          throw new Error("Gemini replaced or unloaded messages. No partial export saved. Retry with the chat visible.");
+        }
+        unstable = 0;
+        const grew = now.length > rows.length;
+        rows = now;
+        if (grew) {
+          lastGrowth = Date.now();
+          changed = true;
+          quiet = 0;
+          break;
+        }
+      } while (Date.now() < until);
+      if (changed) continue;
+      if (unstable || sc.scrollTop > 1 || loading()) {
+        quiet = 0;
+        continue;
+      }
+      if (++quiet === 4) {
+        if (includeMedia) await loadPictures();
+        const finalRows = read();
+        if (finalRows.length !== rows.length || rows.some((row, i) => !sameTurn(row, finalRows[i]))) {
+          quiet = 0;
+          continue;
+        }
+        rows = finalRows;
+        if (!rows[0]?.matches("user-query")) throw new Error("Gemini did not load the opening prompt.");
+        progress("Gemini stopped adding older messages. Check the first prompt in the export.");
+        return rows;
+      }
+    }
+    throw new Error("Gemini history did not settle. No partial export saved. Retry with the chat visible.");
+  }
+  return { names: ['Muse', 'Perplexity', 'Truthly', 'Z.ai'], siteName, extract, exportConversation, serveTruthly, geminiHistory, claudeChain, imageSources };
 })();

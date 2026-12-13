@@ -1,7 +1,7 @@
 {
   "name": "ai-chat-exporter",
   "private": true,
-  "version": "1.2.24",
+  "version": "1.2.25",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,7 +13,7 @@
     "test:watch": "vitest",
     "preview": "vite preview",
     "package:downloads": "node scripts/package-downloads.js",
-    "predeploy": "node scripts/check-deploy.js && npm run build && npm run package:downloads",
+    "predeploy": "node scripts/check-deploy.js && npm run build && npm run package:downloads && node scripts/verify-distribution.js --archives-only",
     "deploy": "node scripts/check-deploy.js && gh-pages -d dist -b gh-pages -m \"Deploy site\""
   },
   "dependencies": {

@@ -211,3 +211,43 @@ describe("saving exports to Downloads", () => {
     expect(await readdir(downloads)).toEqual(["existing"]);
   });
 });
+
+describe("Claude Code chat names", () => {
+  const id = n => `0000000${n}-0000-4000-8000-000000000000`;
+  const row = value => JSON.stringify(value) + "\n";
+  async function claudeHome(files) {
+    const root = await mkdtemp(path.join(tmpdir(), "exporter-claude-names-")); tempPaths.push(root);
+    const project = path.join(root, "projects", "-Users-me");
+    await mkdir(project, { recursive: true });
+    for (const [name, text] of Object.entries(files)) await writeFile(path.join(project, `${name}.jsonl`), text);
+    return { root, project };
+  }
+
+  it("names each chat by its last custom or AI title, wherever it sits, without reading every line", async () => {
+    // A tool output larger than one 8 MB read, so the title lands after a
+    // read boundary and inside a partly read line.
+    const big = "x".repeat(9 << 20);
+    const { root } = await claudeHome({
+      [id(1)]: row({ type: "ai-title", aiTitle: "First guess" }) + row({ type: "user", message: { content: big } }) +
+        row({ type: "ai-title", aiTitle: "Better guess" }) + row({ type: "custom-title", customTitle: "My name" }),
+      // A message that only mentions a marker is not a title.
+      [id(2)]: row({ type: "user", message: { content: 'please print "ai-title" and "custom-title"' } }) + row({ type: "ai-title", aiTitle: "Generated name" }) + '{"type":"custom-title","customTi',
+      [id(3)]: row({ type: "user", message: { content: "no title here" } }),
+    });
+    const titles = Object.fromEntries((await createLocalSessions({ claudeHome: root }).list("claude-code")).map(s => [s.id, s.title]));
+    expect(titles[id(1)]).toBe("My name");
+    expect(titles[id(2)]).toBe("Generated name");
+    expect(titles[id(3)]).toMatch(/^Claude Code chat \d{4}-\d{2}-\d{2} \(00000003\)$/);
+  });
+
+  it("reads a chat's titles again only after the chat changes", async () => {
+    const { root, project } = await claudeHome({ [id(4)]: row({ type: "ai-title", aiTitle: "Before" }) });
+    const store = createLocalSessions({ claudeHome: root });
+    expect((await store.list("claude-code"))[0].title).toBe("Before");
+    const file = path.join(project, `${id(4)}.jsonl`);
+    await writeFile(file, row({ type: "ai-title", aiTitle: "After!" }));
+    const { utimes } = await import("node:fs/promises");
+    await utimes(file, new Date(), new Date(Date.now() + 5000));
+    expect((await store.list("claude-code"))[0].title).toBe("After!");
+  });
+});
