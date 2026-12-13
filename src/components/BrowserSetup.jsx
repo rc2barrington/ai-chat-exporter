@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { buildConsoleCode } from "../parsers/browserScript.js";
 import { copyToClipboard } from "../utils/download.js";
-import { VERSION } from "../appConfig.js";
+import manifest from "../../chrome-extension/manifest.json";
 import "../../chrome-extension/extraBrowserAdapters.js";
 
 export function BrowserSetup() {
@@ -13,7 +13,7 @@ export function BrowserSetup() {
       {globalThis.AIChatExporterExtraAdapters.names.includes("Perplexity") && <p className="fine-print">Muse and Perplexity export conversation text plus uploaded or displayed images. Other file attachments and Perplexity's bulk source list are skipped. After installing or updating the extension, refresh your Perplexity chat once to enable background rendering.</p>}
       {globalThis.AIChatExporterExtraAdapters.names.includes("Truthly") && <p className="fine-print">Truthly: sign in at web.truthly.ai in Chrome and open the chat. The extension saves the whole chat that is open in that tab, with its sources and any images you uploaded.</p>}
       <a className="button" href={`${import.meta.env.BASE_URL}downloads/ai-chat-exporter-extension.zip`} download>Download Chrome extension ↓</a>
-      <span className="release-note">v{VERSION} · No account or subscription</span>
+      <span className="release-note">v{manifest.version_name || manifest.version} · No account or subscription</span>
     </section>
     <section className="panel"><div className="section-header"><h2>A one-time setup</h2><span className="badge">About a minute</span></div><ol className="setup-steps">
       <li><span>1</span><div><h3>Download and unzip</h3><p>Keep the extension folder somewhere permanent, such as Documents.</p></div></li>

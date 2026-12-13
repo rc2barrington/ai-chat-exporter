@@ -225,7 +225,7 @@ function cancelActiveExport() {
   return true;
 }
 
-function finishExportRun(runId, error) {
+function finishExportRun(runId, error, missingMedia = 0) {
   if (activeExportRunId !== runId) return;
 
   const cancelled = isExportCancellation(error);
@@ -240,6 +240,8 @@ function finishExportRun(runId, error) {
     logProgress("Batch export was cancelled.", "info");
   } else if (error) {
     logProgress(`Batch export failed: ${error.message || error}`, "error");
+  } else if (missingMedia) {
+    logProgress(`Export incomplete: chat text saved, but ${missingMedia} media file(s) could not be saved. See the attachment errors above.`, "error");
   } else {
     logProgress("Batch export sequence completed.", "success");
   }
@@ -1338,10 +1340,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     activeExportRunId = runId;
     activeExportAbortController = abortController;
     logsList = [];
-    logProgress(`AI Chat Exporter v${chrome.runtime.getManifest().version} started this run.`, "info");
+    const manifest = chrome.runtime.getManifest();
+    logProgress(`AI Chat Exporter v${manifest.version_name || manifest.version} started this run.`, "info");
 
     runBatchExport(exportTargets, request.options, runId, abortController.signal)
-      .then(() => finishExportRun(runId, null))
+      .then(missingMedia => finishExportRun(runId, null, missingMedia))
       .catch(err => finishExportRun(runId, err));
 
     sendResponse({
@@ -1429,6 +1432,12 @@ function saveDownload(url, filename, signal) {
         chrome.downloads.search({ id: downloadId }, items => finish(resolve, (items && items[0]) || { id: downloadId, filename }));
       };
       chrome.downloads.onChanged.addListener(listener);
+      // Tiny files may already be complete when the listener is installed.
+      chrome.downloads.search({ id: downloadId }, items => {
+        if (settled || chrome.runtime.lastError || !items?.length) return;
+        if (items[0].state === "complete") finish(resolve, items[0]);
+        else if (items[0].state === "interrupted") finish(reject, new Error("Download interrupted."));
+      });
     });
   });
 }
@@ -1455,6 +1464,7 @@ function revokeOffscreenUrl(url) {
 async function runBatchExport(targetTabs, options, runId, signal) {
   logProgress(`Starting ${targetTabs.length > 1 ? "batch " : ""}export of ${targetTabs.length} chat(s) in background...`, "info");
   let successfulExports = 0;
+  let missingMedia = 0;
   let failedExports = 0;
   const failureDetails = [];
 
@@ -1634,7 +1644,7 @@ async function runBatchExport(targetTabs, options, runId, signal) {
         logProgress(`Injecting scraper script...`, "info");
         await chrome.scripting.executeScript({
           target: { tabId: tabId },
-          files: ["chatgptConversation.js", "browserAdapters.js", "extraBrowserAdapters.js", "exportTransport.js", "contentScript.js"]
+          files: ["chatgptConversation.js", "browserAdapters.js", "extraBrowserAdapters.js", "exportCore.js", "exportTransport.js", "contentScript.js"]
         });
 
         throwIfExportCancelled(signal);
@@ -1732,6 +1742,10 @@ async function runBatchExport(targetTabs, options, runId, signal) {
           const packagedUrl = offscreenResponse &&
             (offscreenResponse.downloadUrl || offscreenResponse.dataUrl);
           const folderFiles = offscreenResponse && Array.isArray(offscreenResponse.files) ? offscreenResponse.files : null;
+          let missing = offscreenResponse?.missingMedia || 0;
+          const reportSaved = path => logProgress(missing
+            ? `Saved ${path} with ${missing} missing media file(s).`
+            : `Successfully downloaded: ${path}`, missing ? "error" : "success");
           if (offscreenResponse && offscreenResponse.status === "success" && folderFiles && folderFiles.length) {
             // A chat with attachments becomes a folder in Downloads: its
             // Markdown plus media/. If a folder of that name already holds an
@@ -1750,9 +1764,18 @@ async function runBatchExport(targetTabs, options, runId, signal) {
               }
               for (const file of media) {
                 throwIfExportCancelled(signal);
-                await saveDownload(file.url, `${folder}/${file.path}`, signal);
+                try {
+                  const saved = await saveDownload(file.url, `${folder}/${file.path}`, signal);
+                  if (!String(saved.filename).replaceAll("\\", "/").endsWith("/" + file.path)) {
+                    throw new Error("Chrome changed the filename. The Markdown link may not match.");
+                  }
+                } catch (error) {
+                  if (signal.aborted || isExportCancellation(error)) throw error;
+                  missing++;
+                  logProgress(`Could not save ${file.path} as linked: ${error.message}`, "error");
+                }
               }
-              logProgress(`Successfully downloaded: ${folder}/ (${folderFiles.length} files)`, "success");
+              reportSaved(missing ? folder + "/" : `${folder}/ (${folderFiles.length} files)`);
             } finally {
               for (const file of folderFiles) await revokeOffscreenUrl(file.url);
             }
@@ -1764,7 +1787,7 @@ async function runBatchExport(targetTabs, options, runId, signal) {
             logProgress(`Starting download of: ${filename}...`, "info");
             try {
               await saveDownload(packagedUrl, filename, signal);
-              logProgress(`Successfully downloaded: ${filename}`, "success");
+              reportSaved(filename);
             } finally {
               if (packagedUrl.startsWith("blob:")) await revokeOffscreenUrl(packagedUrl);
             }
@@ -1775,6 +1798,7 @@ async function runBatchExport(targetTabs, options, runId, signal) {
             const errMsg = (offscreenResponse && offscreenResponse.error) || "Offscreen packaging failed.";
             throw new Error(`Export packaging failed for "${tabTitle}": ${errMsg}`);
           }
+          missingMedia += missing;
 
         } else {
           const errMessage = (response && response.error) || "Scraper failed to return data.";
@@ -1805,6 +1829,7 @@ async function runBatchExport(targetTabs, options, runId, signal) {
         `Failures: ${failureDetails.join(" | ")}`
       );
     }
+    return missingMedia;
 
   } finally {
     // Always close offscreen document when finished to release resources

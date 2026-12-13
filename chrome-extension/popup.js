@@ -4,7 +4,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Read the version from the manifest so the badge always matches the build
   // Chrome actually loaded, instead of a hardcoded number that goes stale.
   const versionBadge = document.getElementById("version-badge");
-  if (versionBadge) versionBadge.textContent = "v" + chrome.runtime.getManifest().version;
+  const manifest = chrome.runtime.getManifest();
+  if (versionBadge) versionBadge.textContent = "v" + (manifest.version_name || manifest.version);
   const tabList = document.getElementById("tab-list");
   const exportBtn = document.getElementById("export-btn");
   const cancelBtn = document.getElementById("cancel-btn");
@@ -81,6 +82,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // 120-tab rescan while the remaining exports were still running.
       const isTerminal =
         request.message === "Batch export sequence completed." ||
+        request.message.startsWith("Export incomplete:") ||
         request.message.startsWith("Batch export was cancelled.") ||
         request.message.startsWith("Batch export failed:");
       if (

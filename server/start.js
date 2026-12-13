@@ -14,11 +14,21 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("AI_
 const address = `http://127.0.0.1:${port}/ai-chat-exporter/?source=codex`;
 const store = createLocalSessions();
 const api = localSessionsMiddleware(store);
-const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".zip": "application/zip", ".png": "image/png" };
+const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".zip": "application/zip", ".png": "image/png", ".json": "application/json", ".shortcut": "application/octet-stream" };
 const server = http.createServer((req, res) => {
   api(req, res, async () => {
     try {
       const url = new URL(req.url, address);
+      // Local session access requires the numeric loopback origin.
+      const entry = url.pathname === "/" || url.pathname === "/ai-chat-exporter" ||
+        (url.pathname === "/ai-chat-exporter/" && req.headers.host === `localhost:${port}`);
+      if (entry && (req.method === "GET" || req.method === "HEAD")) {
+        const target = new URL(address);
+        if (url.search) target.search = url.search;
+        res.writeHead(302, { Location: target.href, "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
       const relative = decodeURIComponent(url.pathname).replace(/^\/ai-chat-exporter\/?/, "");
       const filename = path.resolve(root, relative || "index.html");
       if (filename !== root && !filename.startsWith(root + path.sep)) { res.writeHead(403); res.end(); return; }

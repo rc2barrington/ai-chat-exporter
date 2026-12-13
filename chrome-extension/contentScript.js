@@ -134,6 +134,8 @@
   }
 
   async function runExport(options, chatGptContext) {
+    const manifest = chrome.runtime.getManifest();
+    const exporterVersion = manifest.version_name || manifest.version;
     function checkCancelled() {
       if (exportCancelled) throw new Error("Export cancelled.");
     }
@@ -167,8 +169,7 @@
           const target = new URL(item.url, location.href);
           const response = await fetch(target.href, { credentials: target.origin === location.origin ? 'include' : 'omit', signal: abortController.signal });
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const blob = await response.blob();
-          if (!blob.size || /^text\/html/i.test(blob.type) || (item.kind === 'image' && /^text\//i.test(blob.type))) throw new Error('Attachment URL did not return the expected file.');
+          const blob = globalThis.AIChatExporterCore.validateMedia(await response.blob(), item.kind);
           const base64 = await new Promise((resolve, reject) => {
             const reader = new FileReader();
             const cleanup = () => abortController.signal.removeEventListener('abort', onAbort);
@@ -190,14 +191,14 @@
         }
       }
       data.remoteQueue = unresolved;
-      return { ...data, exporterVersion: chrome.runtime.getManifest().version };
+      return { ...data, exporterVersion };
     }
     if (globalThis.AIChatExporterBrowserAdapters?.isGoogleSearch(location.href)) {
       updateProgress("Reading Google AI answers and citations without activating the tab...");
       const data = await globalThis.AIChatExporterBrowserAdapters.exportGoogle(document, location.href, {
         includeMedia: options.includeMedia, signal: abortController.signal,
       });
-      return { ...data, exporterVersion: chrome.runtime.getManifest().version };
+      return { ...data, exporterVersion };
     }
 
     // Grok is tested FIRST: it marks messages with [data-testid="user-message"]
@@ -209,8 +210,10 @@
     const isChatGPT = !isGrok && isChatGPTHost && (
       !!document.querySelector('[data-message-author-role]') || /\/c\/[^/?#]+/.test(location.pathname)
     );
-    const isClaude = !isGrok && !!document.querySelector('[data-testid="user-message"]');
-    const isGemini = !isGrok && !!document.querySelector('user-query');
+    const isClaude = /(^|\.)claude\.(ai|com)$/.test(location.hostname) &&
+      (location.pathname.startsWith("/chat/") || !!document.querySelector('[data-testid="user-message"]'));
+    const isGemini = /(^|\.)gemini\.google\.com$/.test(location.hostname);
+    let geminiRows;
 
     if (!isChatGPT && !isClaude && !isGemini && !isGrok) {
       throw new Error("No messages found. Open this on a Claude.ai, ChatGPT, Gemini, or Grok conversation.");
@@ -473,80 +476,7 @@
         `Active ChatGPT chain loaded: ${chatGptApiMessages.length} messages. Text history scrolling is not needed.`
       );
     } else if (isGemini) {
-      // The background worker keeps this in-place tab moving with wake pulses
-      // and a requestAnimationFrame bridge. Trigger Gemini's lazy-loader by
-      // scrolling the infinite-scroller to 0 and dispatching a scroll event.
-      //
-      // Verified live (2026-07, 340-message chat):
-      //   - scrollTop=0 alone does NOT trigger the loader; the scroll
-      //     event dispatch is required.
-      //   - After each ~20-message batch, Gemini restores scrollTop back
-      //     down, so every round must re-scroll to 0.
-      //   - Batches can stall for 1-2 rounds then resume, so "done"
-      //     requires several consecutive rounds with zero growth.
-      const gScroller = () =>
-        document.querySelector('infinite-scroller.chat-history') ||
-        scrollEl || document.scrollingElement || document.documentElement;
-      const msgCount = () => document.querySelectorAll('user-query, model-response').length;
-
-      // The wait is adaptive rather than a flat timeout. A fixed 15s wait per
-      // round meant an already-complete conversation sat silent for a full
-      // minute (4 rounds x 15s) before the export moved on, which looked
-      // exactly like a hang. While Gemini is rendering a batch its
-      // scrollHeight keeps changing, so treat that as activity and keep
-      // waiting; once the page goes quiet, stop waiting early.
-      //
-      // Quiet windows escalate across consecutive empty rounds. A batch that
-      // is merely slow to come back from the server shows no scrollHeight
-      // activity either, so bailing after one short quiet window would stop
-      // early and drop the oldest messages -- the original Gemini bug. The
-      // escalation keeps ~20s of total patience before concluding the top is
-      // reached, while still reporting progress every few seconds.
-      const QUIET_STEPS_MS = [2500, 4000, 6000, 8000];
-      const MAX_WAIT_MS = 25000; // ceiling for one very large batch
-      const DONE_AFTER_QUIET_ROUNDS = QUIET_STEPS_MS.length;
-
-      let prevCount = msgCount();
-      let emptyRounds = 0;
-      updateProgress(`Loading history... ${prevCount} messages so far`);
-
-      while (emptyRounds < DONE_AFTER_QUIET_ROUNDS) {
-        checkCancelled();
-
-        const sc = gScroller();
-        sc.scrollTop = 0;
-        sc.dispatchEvent(new Event('scroll', { bubbles: true }));
-
-        const quietMs = QUIET_STEPS_MS[Math.min(emptyRounds, QUIET_STEPS_MS.length - 1)];
-        const started = Date.now();
-        let lastActivity = Date.now();
-        let lastHeight = sc.scrollHeight;
-        let grew = false;
-
-        while (Date.now() - started < MAX_WAIT_MS) {
-          await sleep(250);
-          checkCancelled();
-          if (msgCount() > prevCount) { grew = true; break; }
-          const h = gScroller().scrollHeight;
-          if (h !== lastHeight) { lastHeight = h; lastActivity = Date.now(); }
-          if (Date.now() - lastActivity > quietMs) break;
-        }
-
-        const now = msgCount();
-        if (grew) {
-          emptyRounds = 0;
-          prevCount = now;
-          updateProgress(`Loading history... ${now} messages`);
-        } else {
-          emptyRounds++;
-          // Report every round so a slow load never looks like a freeze.
-          updateProgress(`Loading history... ${now} messages (checking for older, ${emptyRounds}/${DONE_AFTER_QUIET_ROUNDS})`);
-        }
-      }
-
-      updateProgress(`History loaded: ${msgCount()} messages.`);
-      gScroller().scrollTop = 0;
-      await sleep(300);
+      geminiRows = await globalThis.AIChatExporterExtraAdapters.geminiHistory(document, sleep, checkCancelled, updateProgress, options.includeMedia);
     } else {
       // ChatGPT DOM fallback. Put its real scroll container at the top and let
       // the virtualizer settle. The capture phase below performs one careful,
@@ -647,19 +577,6 @@
       return filename;
     }
 
-    // Gemini shows an uploaded or generated picture as a preview from
-    // lh3.googleusercontent.com/gg/... (512 pixels wide for an upload).
-    // "=s0" asks for the size Google stored.
-    function fullSizeImageUrl(src) {
-      try {
-        const url = new URL(src, location.href);
-        if (url.hostname !== 'lh3.googleusercontent.com' || !/^\/gg\/[^/=]+$/.test(url.pathname)) return '';
-        url.pathname += '=s0';
-        return url.href;
-      } catch (error) {
-        return '';
-      }
-    }
 
     function generateMediaFilename(url, kind, idx, preferredFilename, mimeType) {
       let basePart = "";
@@ -728,48 +645,6 @@
       return sanitizeMediaBasename(matches ? matches[1].trim() : label);
     }
 
-    function bestMediaSource(element) {
-      const srcsets = [
-        element.getAttribute('srcset'),
-        element.getAttribute('data-srcset'),
-      ];
-      const picture = element.closest('picture');
-      if (picture) {
-        picture.querySelectorAll('source').forEach(source => {
-          srcsets.push(source.getAttribute('srcset'), source.getAttribute('data-srcset'));
-        });
-      }
-
-      let largestCandidate = '';
-      let largestScore = -1;
-      for (const srcset of srcsets.filter(Boolean)) {
-        if (srcset.startsWith('data:')) continue;
-        for (const entry of srcset.split(',')) {
-          const parts = entry.trim().split(/\s+/);
-          const url = parts[0];
-          if (!url) continue;
-          const descriptor = parts[1] || '1x';
-          const widthMatch = descriptor.match(/^(\d+)w$/i);
-          const densityMatch = descriptor.match(/^([\d.]+)x$/i);
-          const score = widthMatch
-            ? Number(widthMatch[1])
-            : densityMatch
-              ? Number(densityMatch[1]) * 1000
-              : 1;
-          if (score > largestScore) {
-            largestScore = score;
-            largestCandidate = url;
-          }
-        }
-      }
-      if (largestCandidate) return largestCandidate;
-
-      const direct = element.currentSrc || element.src ||
-        element.getAttribute('src') || element.getAttribute('data-src') ||
-        element.getAttribute('data-original') || element.getAttribute('data-url');
-      if (direct) return direct;
-      return '';
-    }
 
     function semanticMediaMarker(element) {
       return [
@@ -789,7 +664,7 @@
         /drive-thirdparty\.googleusercontent\.com\/\d+\/type\//i.test(src || '')
       ) return true;
       const ancestor = element.closest(
-        'nav, header, message-actions, sources-list, [class*="message-action"], ' +
+        'nav, header, message-actions, sources-list, [class*="message-action"]:not(.message-actions-hover-boundary), ' +
         '[class*="source-icon"], [class*="youtube"], [data-testid*="avatar"]'
       );
       // Gemini marks each whole turn "message-actions-hover-boundary". A
@@ -797,18 +672,17 @@
       const message = element.closest('user-query, model-response');
       if (ancestor && !(message && ancestor.contains(message))) return true;
       if (/\/s2\/favicons|favicon(?:s)?\b/i.test(src || '')) return true;
-      if (element.getAttribute('aria-hidden') === 'true') return true;
-
       const semanticContent = element.closest(
-        '[class*="attachment"], [class*="uploaded"], [class*="generated-image"], ' +
+        'generated-image, user-uploaded-image, [class*="attachment"], [class*="uploaded"], [class*="generated-image"], ' +
         '[class*="image-container"], [data-testid*="attachment"], [data-testid*="image"]'
       );
-      if (semanticContent) return false;
+      if (semanticContent || (isGemini && /^https:\/\/lh3\.googleusercontent\.com\/gg(?:-dl)?\//.test(src))) return false;
+      if (element.getAttribute('aria-hidden') === 'true') return true;
 
       const width = element.naturalWidth || element.width || 0;
       const height = element.naturalHeight || element.height || 0;
-      if (/\b(?:avatar|profile|logo|icon|emoji|badge)\b/i.test(marker) && !alt) return true;
-      return width > 0 && height > 0 && width <= 48 && height <= 48 && !alt;
+      if (/\b(?:avatar|profile|logo|icon|emoji|badge)\b/i.test(marker) && alt === 'Image') return true;
+      return width > 0 && height > 0 && width <= 48 && height <= 48 && alt === 'Image';
     }
 
     function backgroundMediaUrl(element) {
@@ -894,16 +768,15 @@
 
         // ----- Media capture -----
         if (tag === 'img') {
-          const src = bestMediaSource(child);
+          const { url: src, fallbackUrl } = globalThis.AIChatExporterExtraAdapters.imageSources(child, location.href, isGemini);
           const alt = globalThis.AIChatExporterBrowserAdapters.imageLabel(child, isGemini);
           if (!src || isDecorativeImage(child, src, alt)) return;
           if (isChatGPT && chatGptApiMessages) return;
 
-          const fullSize = fullSizeImageUrl(src);
-          const fname = enqueueMedia(fullSize || src, 'image', alt, {
+          const fname = enqueueMedia(src, 'image', alt, {
             preferredFilename: filenameFromLabel(alt),
             mimeType: child.getAttribute('type') || '',
-            fallbackUrl: fullSize ? src : '',
+            fallbackUrl,
           });
           const altText = alt ? ` - "${alt}"` : '';
           if (fname) {
@@ -955,7 +828,7 @@
           if (
             width < 64 || height < 64 ||
             /\b(?:avatar|logo|icon|spinner|loading)\b/i.test(marker) ||
-            child.closest('message-actions, [class*="message-action"]')
+            child.closest('message-actions, [class*="message-action"]:not(.message-actions-hover-boundary)')
           ) return;
           try {
             const label = child.getAttribute('aria-label') || child.getAttribute('title') || 'canvas image';
@@ -989,6 +862,16 @@
         }
 
         if (tag !== 'a') {
+          // Photo tiles are often buttons named "photo.jpg". Reading the
+          // nested image avoids opening a file viewer and losing the photo.
+          if ((tag === 'button' || child.getAttribute('role') === 'button') &&
+              Array.from(child.querySelectorAll('img')).some(img => {
+                const { url } = globalThis.AIChatExporterExtraAdapters.imageSources(img, location.href, isGemini);
+                return url && !isDecorativeImage(img, url, globalThis.AIChatExporterBrowserAdapters.imageLabel(img, isGemini));
+              })) {
+            out += nodeToMarkdown(child);
+            return;
+          }
           const attachmentInfo = elementAttachmentInfo(child);
           if (attachmentInfo && !(isChatGPT && chatGptApiMessages)) {
             if (attachmentInfo.interactive) {
@@ -1074,9 +957,6 @@
 
     function cleanText(s) { return s.replace(/\n{3,}/g, '\n\n').trim(); }
 
-    function cleanGeminiText(s) {
-      return s.replace(/\s{2,}[A-Z]{2,5}(?:\+\s*\d+)?\s*$/gm, '');
-    }
 
     function withoutChatGptAttachmentPlaceholders(value) {
       return cleanText(String(value || '')
@@ -1998,9 +1878,6 @@
     const ordered = [];
     let captureOrder = 0;
 
-    // Gemini's virtualizer recycles DOM nodes, so element-reference dedup
-    // doesn't work. Use a text fingerprint (first 200 chars of role+text)
-    // to avoid duplicates from recycled elements.
     const seenTexts = new Set();
 
     // claude.ai virtualizes long chats: only ~10 message wrappers are
@@ -2027,7 +1904,7 @@
       const absTop = (el) => Math.round(el.getBoundingClientRect().top + base);
 
       document.querySelectorAll('[data-testid="user-message"]').forEach(el => {
-        const fp = 'Y|' + (el.textContent || '').trim().slice(0, 200);
+        const fp = 'Y|' + (el.getAttribute('data-message-id') || absTop(el) + '|' + el.textContent);
         if (seenTexts.has(fp)) return;
         const txt = cleanText(nodeToMarkdown(el));
         if (!txt) return;
@@ -2047,7 +1924,7 @@
       }
       blocks.forEach(el => {
         if (el.closest('[data-testid="user-message"]')) return;
-        const fp = 'C|' + (el.textContent || '').trim().slice(0, 200);
+        const fp = 'C|' + (el.getAttribute('data-message-id') || absTop(el) + '|' + el.textContent);
         if (seenTexts.has(fp)) return;
         const txt = cleanText(nodeToMarkdown(el));
         if (!txt) return;
@@ -2098,11 +1975,17 @@
       // order). No dedup: in a single pass every element is distinct, and
       // fingerprint dedup would wrongly drop legitimately repeated messages
       // (e.g. the user answering "yes" twice).
-      document.querySelectorAll('user-query, model-response').forEach(el => {
+      geminiRows.forEach(el => {
         const role = el.tagName.toLowerCase() === 'user-query' ? '## You' : '## Gemini';
         let txt = cleanText(nodeToMarkdown(el));
-        if (role === '## Gemini') txt = cleanGeminiText(txt);
-        if (!txt) return; // e.g. image-only message with media export off
+        if (el.querySelector('generated-image, user-uploaded-image, .image-container img, img[loading="lazy"]') && !txt.includes('![')) {
+          if (options.includeMedia) {
+            const filename = 'missing-image-' + captureOrder;
+            mediaResolutionFailures.push({ filename, url: '', error: 'Gemini did not expose this picture.' });
+            txt = cleanText(txt + '\n\n[Image unavailable: ' + filename + ']');
+          } else if (!txt) txt = '[Image]';
+        }
+        if (!txt) return;
         ordered.push({ el: el, role: role, text: txt, ord: captureOrder++ });
       });
     }
@@ -2132,7 +2015,7 @@
     // message, in order, no scrolling. Media files are pushed onto the
     // local queue (fetched below in page context, where cookies apply).
     function buildOrderedFromClaudeApi() {
-      const msgs = claudeApiData.chat_messages || [];
+      const msgs = globalThis.AIChatExporterExtraAdapters.claudeChain(claudeApiData);
       msgs.forEach((m, i) => {
         const role = m.sender === "human" ? "## You" : "## Claude";
         const parts = [];
@@ -2202,7 +2085,9 @@
           }
         });
 
-        (m.content || []).forEach(b => {
+        const blocks = Array.isArray(m.content) ? m.content : [];
+        if (!blocks.some(b => b?.type === "text" && b.text?.trim()) && m.text?.trim()) parts.push(m.text.trim());
+        blocks.forEach(b => {
           if (!b) return;
           if (b.type === "text" && b.text && b.text.trim()) {
             parts.push(b.text.trim());
@@ -2407,7 +2292,10 @@
       ordered.length = 0;
       chatGptApiMessages.forEach((message, index) => {
         const dom = domById.get(message.id);
-        let text = dom ? dom.text : message.text;
+        // A mounted turn can still be collapsed or only partly rendered.
+        // Never replace a complete API answer with a shorter page fragment.
+        const original = withoutChatGptAttachmentPlaceholders(message.text);
+        let text = dom && dom.text.length >= original.length ? dom.text : message.text;
         if (options.includeMedia) {
           const attachmentMarkdown = chatGptAttachmentMarkdown(message);
           text = withoutChatGptAttachmentPlaceholders(text);
@@ -2462,62 +2350,7 @@
         const item = localQueue[i];
         updateProgress(`Fetching local attachment ${i+1}/${localQueue.length}: ${item.filename}...`);
         try {
-          let blob = null;
-
-          if (item.url.startsWith('blob:')) {
-            // blob: URLs (Gemini generated images, etc.) often can't be fetched — try canvas first.
-            if (item.kind === 'image') {
-              const imgEl = Array.from(document.querySelectorAll('img')).find(el => el.src === item.url);
-              if (imgEl && imgEl.naturalWidth) {
-                const cvs = document.createElement('canvas');
-                cvs.width = imgEl.naturalWidth;
-                cvs.height = imgEl.naturalHeight;
-                cvs.getContext('2d').drawImage(imgEl, 0, 0);
-                blob = await new Promise(resolve => cvs.toBlob(resolve, 'image/png'));
-              }
-            } else if (item.kind === 'video') {
-              const vidEl = Array.from(document.querySelectorAll('video')).find(el => {
-                const s = el.src || (el.querySelector('source') && el.querySelector('source').src) || '';
-                return s === item.url;
-              });
-              if (vidEl && vidEl.videoWidth) {
-                const cvs = document.createElement('canvas');
-                cvs.width = vidEl.videoWidth;
-                cvs.height = vidEl.videoHeight;
-                cvs.getContext('2d').drawImage(vidEl, 0, 0);
-                blob = await new Promise(resolve => cvs.toBlob(resolve, 'image/png'));
-              }
-            }
-            // Fall back to fetch if canvas didn't work (e.g. data: URLs or other blob types)
-            if (!blob || !blob.size) {
-              const res = await fetch(item.url, {
-                credentials: 'include',
-                signal: abortController.signal,
-              });
-              if (!res.ok) throw new Error('HTTP ' + res.status);
-              blob = await res.blob();
-            }
-          } else {
-            // Try the original, then a fallback such as a preview copy.
-            let lastError = null;
-            for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))]) {
-              try {
-                const res = await fetch(url, {
-                  credentials: 'include',
-                  signal: abortController.signal,
-                });
-                if (!res.ok) throw new Error('HTTP ' + res.status);
-                blob = await res.blob();
-                if (!blob.size) throw new Error('Empty file');
-                break;
-              } catch (error) {
-                if (abortController.signal.aborted) throw error;
-                blob = null;
-                lastError = error;
-              }
-            }
-            if (!blob) throw lastError || new Error('No file URL');
-          }
+          const blob = await globalThis.AIChatExporterCore.readPageMedia(item, document, abortController.signal);
 
           const base64Data = await new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -2571,7 +2404,7 @@
       title,
       siteName,
       date,
-      exporterVersion: chrome.runtime.getManifest().version,
+      exporterVersion,
       messageCount: ordered.length,
       history: isChatGPT && chatGptApiMessages ? { status: "complete", basis: "Authoritative ChatGPT root-to-current conversation chain" } : { status: "page_capture", basis: "Conversation messages loaded from the provider page" },
       messages: ordered.map(m => ({ role: m.role, text: m.text })),

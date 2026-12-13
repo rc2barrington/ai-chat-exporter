@@ -7,9 +7,122 @@ import { buildConsoleCode } from "../src/parsers/browserScript.js";
 const source = readFileSync(new URL("../chrome-extension/browserAdapters.js", import.meta.url), "utf8");
 const context = { URL, setTimeout, clearTimeout };
 vm.runInNewContext(source, context);
+vm.runInNewContext(readFileSync(new URL("../chrome-extension/extraBrowserAdapters.js", import.meta.url), "utf8"), context);
 const adapters = context.AIChatExporterBrowserAdapters;
 const documentFor = html => parseHTML(`<html><body>${html}</body></html>`).document;
 const turn = (question, answer) => `<div jsname="RH7zg"><span jsname="eFVkfb">${question}</span><div data-container-id="main-col">${answer}</div><div data-container-id="rhs-col">Duplicated snippet</div></div>`;
+
+describe("browser conversation history", () => {
+  it.each([null, "00000000-0000-0000-0000-000000000000", "00000000-0000-4000-8000-000000000000"])(
+    "follows Claude's selected branch back to root %s, excluding abandoned replies", root => {
+      const data = { current_leaf_message_uuid: "b", chat_messages: [
+        { uuid: "a", parent_message_uuid: root },
+        { uuid: "other", parent_message_uuid: "a" },
+        { uuid: "b", parent_message_uuid: "a" }
+      ] };
+      expect(context.AIChatExporterExtraAdapters.claudeChain(data).map(m => m.uuid)).toEqual(["a", "b"]);
+      data.chat_messages.pop();
+      expect(() => context.AIChatExporterExtraAdapters.claudeChain(data)).toThrow(/broken/);
+    }
+  );
+
+  it("does not mistake a missing Claude parent or a loop for the beginning", () => {
+    const data = { current_leaf_message_uuid: "b", chat_messages: [
+      { uuid: "a", parent_message_uuid: null },
+      { uuid: "b", parent_message_uuid: "00000000-0000-4000-8000-000000000001" }
+    ] };
+    expect(() => context.AIChatExporterExtraAdapters.claudeChain(data)).toThrow(/broken/);
+    data.chat_messages[0].parent_message_uuid = "b";
+    data.chat_messages[1].parent_message_uuid = "a";
+    expect(() => context.AIChatExporterExtraAdapters.claudeChain(data)).toThrow(/broken/);
+  });
+
+  it("retries delayed Gemini batches and preserves identical turns", async () => {
+    vi.useFakeTimers();
+    context.Date = Date;
+    try {
+      const pair = "<user-query>yes</user-query><model-response>ok</model-response>";
+      const doc = documentFor('<infinite-scroller class="chat-history">' + pair.repeat(40) + '</infinite-scroller>');
+      const sc = doc.querySelector("infinite-scroller");
+      let triggers = 0;
+      sc.addEventListener("scroll", () => {
+        if (++triggers === 3) sc.insertAdjacentHTML("afterbegin", pair.repeat(40));
+      });
+      const wait = ms => vi.advanceTimersByTimeAsync(ms);
+      setTimeout(() => sc.insertAdjacentHTML("afterbegin", "<user-query>first</user-query><model-response>start</model-response>"), 23000);
+      const rows = await context.AIChatExporterExtraAdapters.geminiHistory(doc, wait, () => {}, () => {});
+      expect(rows.length).toBe(162);
+      expect(rows[0].textContent).toBe("first");
+    } finally { delete context.Date; vi.useRealTimers(); }
+  });
+
+  it("rejects a Gemini window with a missing middle turn", async () => {
+    const doc = documentFor('<infinite-scroller class="chat-history"><user-query>a</user-query><model-response>b</model-response><user-query>c</user-query></infinite-scroller>');
+    await expect(context.AIChatExporterExtraAdapters.geminiHistory(doc, async () => doc.querySelector("model-response")?.remove(), () => {}, () => {})).rejects.toThrow(/unloaded/);
+  });
+
+  it("loads a Gemini picture whose URL only appears when the tile is scrolled into view", async () => {
+    const doc = documentFor('<infinite-scroller class="chat-history"><user-query>First</user-query><model-response><generated-image></generated-image></model-response></infinite-scroller>');
+    const sc = doc.querySelector("infinite-scroller");
+    const tile = doc.querySelector("generated-image");
+    Object.defineProperty(sc, "clientHeight", { value: 600 });
+    sc.scrollTop = 0;
+    sc.getBoundingClientRect = () => ({ top: 0 });
+    tile.getBoundingClientRect = () => ({ top: 1900 });
+    let now = 0;
+    context.Date = { now: () => now };
+    try {
+      const rows = await context.AIChatExporterExtraAdapters.geminiHistory(doc, async ms => {
+        now += ms;
+        if (sc.scrollTop > 1000) tile.innerHTML = '<img src="https://example.test/lazy.png">';
+      }, () => {}, () => {});
+      expect(rows[1].querySelector("img").getAttribute("src")).toBe("https://example.test/lazy.png");
+    } finally { delete context.Date; }
+  });
+
+  it("waits for Gemini to mount, accepts an equivalent redraw, and ignores hidden spinners", async () => {
+    vi.useFakeTimers();
+    context.Date = Date;
+    try {
+      const doc = documentFor("");
+      const pair = "<user-query>again</user-query><model-response>ok</model-response>";
+      const start = Date.now();
+      setTimeout(() => {
+        doc.body.innerHTML = '<infinite-scroller class="chat-history">' + pair + '</infinite-scroller>';
+      }, 500);
+      setTimeout(() => { doc.querySelector("infinite-scroller").innerHTML = ""; }, 1000);
+      setTimeout(() => {
+        doc.querySelector("infinite-scroller").innerHTML = '<mat-spinner hidden></mat-spinner>' + pair.repeat(2);
+      }, 1500);
+      setTimeout(() => {
+        const sc = doc.querySelector("infinite-scroller");
+        sc.replaceChildren(...Array.from(sc.children, child => child.cloneNode(true)));
+      }, 5000);
+      const rows = await context.AIChatExporterExtraAdapters.geminiHistory(doc, ms => vi.advanceTimersByTimeAsync(ms), () => {}, () => {});
+      expect(rows).toHaveLength(4);
+      expect(rows.every(row => doc.contains(row))).toBe(true);
+      expect(Date.now() - start).toBeLessThan(30000);
+    } finally { delete context.Date; vi.useRealTimers(); }
+  });
+
+  it("keeps loading while Gemini is busy and still adding history after three minutes", async () => {
+    vi.useFakeTimers();
+    context.Date = Date;
+    try {
+      const pair = "<user-query>same</user-query><model-response>reply</model-response>";
+      const doc = documentFor('<infinite-scroller class="chat-history" aria-busy="true">' + pair + '</infinite-scroller>');
+      const sc = doc.querySelector("infinite-scroller");
+      for (let batch = 1; batch <= 4; batch++) {
+        setTimeout(() => {
+          sc.insertAdjacentHTML("afterbegin", pair.repeat(5));
+          if (batch === 4) sc.removeAttribute("aria-busy");
+        }, batch * 50000);
+      }
+      const rows = await context.AIChatExporterExtraAdapters.geminiHistory(doc, ms => vi.advanceTimersByTimeAsync(ms), () => {}, () => {});
+      expect(rows).toHaveLength(42);
+    } finally { delete context.Date; vi.useRealTimers(); }
+  });
+});
 
 describe("Google Search adapters", () => {
   it("exports AI Overviews, not the ordinary search results around them", () => {
